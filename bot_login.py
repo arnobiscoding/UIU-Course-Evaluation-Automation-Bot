@@ -31,6 +31,7 @@ import logging
 load_dotenv()
 
 LOGIN_URL = 'https://ucam.uiu.ac.bd/Security/Login.aspx'
+EVAL_TABLE_SELECTOR = 'table.data-table, table.evaluationTable'
 
 
 def create_driver(headless: bool = True, window_size: str = "1920,1080"):
@@ -177,18 +178,10 @@ def select_course_and_expected_grade(driver, wait, course_value: str = None, exp
         logger.info(f'Selecting course: {course_value}')
         sel.select_by_value(course_value)
 
-        # After selecting, page likely triggers postback/UpdatePanel. Wait for progress then for form panel.
-        try:
-            # Wait for progress indicator to appear or for panel to be updated
-            wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, 'div.panel.panel-default.pp')))
-        except Exception:
-            # fallback: wait for evaluation table (may appear later)
-            pass
-
         # Wait for evaluation table to be present (longer timeout)
         longwait = WebDriverWait(driver, 20)
         try:
-            longwait.until(EC.presence_of_element_located((By.CSS_SELECTOR, 'table.evaluationTable')))
+            longwait.until(EC.presence_of_element_located((By.CSS_SELECTOR, EVAL_TABLE_SELECTOR)))
         except Exception:
             logger.debug('evaluation table not found after selecting course (it may be loaded later).')
 
@@ -226,7 +219,7 @@ def wait_for_evaluation_loaded(driver, wait, timeout: int = 20):
     """Wait until the evaluation table and faculty label are present and populated."""
     try:
         longwait = WebDriverWait(driver, timeout)
-        longwait.until(EC.presence_of_element_located((By.CSS_SELECTOR, 'table.evaluationTable')))
+        longwait.until(EC.presence_of_element_located((By.CSS_SELECTOR, EVAL_TABLE_SELECTOR)))
 
         # Wait until faculty name is not the placeholder (underscores) and not empty
         def faculty_ready(d):
@@ -244,12 +237,12 @@ def wait_for_evaluation_loaded(driver, wait, timeout: int = 20):
 
 
 def wait_until_not_pending(driver, wait, timeout: int = 20):
-    """Wait until the evaluation status label does not read 'Pending!'."""
+    """Wait until the evaluation status label does not read 'Pending' / 'Pending!'."""
     try:
         def status_ready(d):
             try:
                 text = d.find_element(By.ID, 'ctl00_MainContainer_lblEvaluationStatus').text.strip()
-                return text.lower() != 'pending!'
+                return text != '' and text.rstrip('!').lower() != 'pending'
             except Exception:
                 return False
         WebDriverWait(driver, timeout).until(status_ready)
@@ -259,12 +252,12 @@ def wait_until_not_pending(driver, wait, timeout: int = 20):
 
 
 def wait_until_evaluation_completed(driver, wait, timeout: int = 20):
-    """Wait until the evaluation status label is 'Completed!'. Returns True when matched."""
+    """Wait until the evaluation status label is 'Completed' / 'Completed!'. Returns True when matched."""
     try:
         def status_completed(d):
             try:
                 text = d.find_element(By.ID, 'ctl00_MainContainer_lblEvaluationStatus').text.strip()
-                return text.lower() == 'completed!'
+                return text.rstrip('!').lower() == 'completed'
             except Exception:
                 return False
         WebDriverWait(driver, timeout).until(status_completed)
@@ -279,7 +272,7 @@ def fill_strongly_agree_in_table(driver, wait):
     Returns the count of radios clicked.
     """
     try:
-        table = driver.find_element(By.CSS_SELECTOR, 'table.evaluationTable')
+        table = driver.find_element(By.CSS_SELECTOR, EVAL_TABLE_SELECTOR)
         radios = table.find_elements(By.CSS_SELECTOR, 'input[type=radio][value="5"]')
         clicked = 0
         for r in radios:
@@ -333,14 +326,40 @@ def submit_evaluation_and_wait(driver, wait, preferred_ids=None):
     return None, False
 
 
-def check_expected_grade_error_and_fix(driver, wait, expected_value='A') -> bool:
-    """Check #ctl00_MainContainer_lblMsg for expected-grade error message, set grade and return True if fixed."""
+def dismiss_message_modal(driver):
+    """If the v3 message overlay (#evMsgOverlay.open) is visible, read its text and close it."""
     try:
-        try:
-            msg_el = driver.find_element(By.ID, 'ctl00_MainContainer_lblMsg')
-            msg = msg_el.text.strip()
-        except Exception:
+        overlay = driver.find_element(By.ID, 'evMsgOverlay')
+        cls = overlay.get_attribute('class') or ''
+        if 'open' in cls.split():
             msg = ''
+            try:
+                msg = driver.find_element(By.ID, 'evMsgBody').text.strip()
+            except Exception:
+                pass
+            try:
+                driver.execute_script("if (typeof EvCloseMessage === 'function') { EvCloseMessage(); }")
+            except Exception:
+                try:
+                    driver.find_element(By.ID, 'evMsgClose').click()
+                except Exception:
+                    pass
+            return msg
+    except Exception:
+        pass
+    return ''
+
+
+def check_expected_grade_error_and_fix(driver, wait, expected_value='A') -> bool:
+    """Check #evMsgBody (v3 modal) or #ctl00_MainContainer_lblMsg for expected-grade error, set grade and return True if fixed."""
+    try:
+        msg = dismiss_message_modal(driver)
+        if not msg:
+            try:
+                msg_el = driver.find_element(By.ID, 'ctl00_MainContainer_lblMsg')
+                msg = msg_el.text.strip()
+            except Exception:
+                msg = ''
         if not msg:
             return False
         if 'expected' in msg.lower() and ('grade' in msg.lower() or 'expected grade' in msg.lower()):
@@ -428,6 +447,7 @@ def process_course(driver, wait, course_value, course_text):
                 clicked_id2, ok2 = submit_evaluation_and_wait(driver, wait, preferred_ids=preferred)
                 status['resubmit_after_fix'] = bool(ok2)
                 status['resubmit_clicked_id'] = clicked_id2
+                dismiss_message_modal(driver)
             else:
                 status['resubmit_after_fix'] = False
 
@@ -664,16 +684,18 @@ def js_set_select_and_postback(driver, wait, select_id: str, value: str, postbac
     try:
         # Ensure select is present
         grade_elem = wait.until(EC.presence_of_element_located((By.ID, select_id)))
-        # Set value and dispatch change
-        driver.execute_script("var el=arguments[0]; el.value=arguments[1]; el.dispatchEvent(new Event('change',{bubbles:true}));", grade_elem, value)
-
-        # If we must call __doPostBack explicitly (ASP.NET handlers), do it
-        if postback_target:
-            # call __doPostBack if available
+        has_onchange = bool(grade_elem.get_attribute('onchange'))
+        # Set value; only trigger one postback to avoid duplicate UpdatePanel requests
+        if postback_target and not has_onchange:
+            driver.execute_script("var el=arguments[0]; el.value=arguments[1];", grade_elem, value)
             driver.execute_script("if(typeof __doPostBack === 'function'){ __doPostBack(arguments[0], ''); }", postback_target)
+        else:
+            driver.execute_script("var el=arguments[0]; el.value=arguments[1]; el.dispatchEvent(new Event('change',{bubbles:true}));", grade_elem, value)
 
+        if postback_target or has_onchange:
             # Best-effort: wait for any AJAX / UpdatePanel postbacks or jQuery activity to finish
             try:
+                time.sleep(0.3)
                 wait_for_ajax_and_postbacks(driver, timeout=timeout)
             except Exception:
                 pass
@@ -687,11 +709,11 @@ def js_set_select_and_postback(driver, wait, select_id: str, value: str, postbac
             except Exception:
                 return False
         else:
-            # Wait until evaluationTable is present OR faculty label is populated
+            # Wait until evaluation table is present OR faculty label is populated
             def condition(d):
                 try:
                     # If evaluation table present -> success
-                    if d.find_elements(By.CSS_SELECTOR, 'table.evaluationTable'):
+                    if d.find_elements(By.CSS_SELECTOR, EVAL_TABLE_SELECTOR):
                         return True
                     # Or faculty name populated
                     text = d.find_element(By.ID, 'ctl00_MainContainer_lblFacultyName').text.strip()
@@ -712,15 +734,26 @@ def js_set_select_and_postback(driver, wait, select_id: str, value: str, postbac
 
 
 def set_expected_grade_in_panel_with_retries(driver, wait, value='A', attempts=6, delay=0.6):
-    """Set Expected Grade by locating the select inside the panel where the label 'Expected Grade' appears.
+    """Set Expected Grade by locating the select directly or via the 'Expected Grade' label.
 
     Retries to handle DOM replacement. Returns True if selection successful, False otherwise.
     """
     last_exc = None
-    xpath = "//div[contains(@class,'panel') and contains(@class,'panel-default') and contains(@class,'pp')]//label[normalize-space()='Expected Grade']/following::select[1]"
+    locators = [
+        (By.ID, 'ctl00_MainContainer_ddlExpectedGrade'),
+        (By.XPATH, "//span[contains(@class,'field-label') and normalize-space()='Expected Grade']/following::select[1]"),
+        (By.XPATH, "//div[contains(@class,'panel') and contains(@class,'panel-default') and contains(@class,'pp')]//label[normalize-space()='Expected Grade']/following::select[1]"),
+    ]
     for attempt in range(1, attempts + 1):
         try:
-            sel_elem = wait.until(EC.presence_of_element_located((By.XPATH, xpath)))
+            sel_elem = None
+            for by, sel in locators:
+                elems = driver.find_elements(by, sel)
+                if elems:
+                    sel_elem = elems[0]
+                    break
+            if sel_elem is None:
+                sel_elem = wait.until(EC.presence_of_element_located(locators[0]))
             # try JS set
             try:
                 driver.execute_script("var el=arguments[0]; el.value=arguments[1]; el.dispatchEvent(new Event('change',{bubbles:true}));", sel_elem, value)
@@ -734,7 +767,7 @@ def set_expected_grade_in_panel_with_retries(driver, wait, value='A', attempts=6
             time.sleep(0.25)
             # verify
             try:
-                sel_elem = driver.find_element(By.XPATH, xpath)
+                sel_elem = driver.find_element(By.ID, 'ctl00_MainContainer_ddlExpectedGrade')
                 if sel_elem.get_attribute('value') == value:
                     return True
             except Exception as e:
@@ -792,7 +825,7 @@ def main():
 
         # Now navigate to Course Evaluation page by clicking the specified menu items.
         # 1) Click the top-level menu item (XPath provided)
-        first_xpath = '/html/body/form/div[3]/div[2]/div/div/div/div/div[2]/div[1]/ul/li[5]/a'
+        first_xpath = '/html/body/form/div[3]/div[2]/div/div/div/div/div[2]/div[1]/ul/li[6]/a'
         second_xpath = '/html/body/form/div[3]/div[2]/div/div/div/div/div[2]/div[1]/ul/li[1]'
         third_xpath = '/html/body/form/div[3]/div[2]/div/div/div/div/div[2]/div[1]/ul/li[1]/ul/li/a'
 
